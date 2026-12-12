@@ -81,7 +81,26 @@ impl WinitWindows {
             WindowMode::Windowed => None,
         };
 
+        #[cfg(target_os = "macos")]
+        let use_simple_fullscreen =
+            window.borderless_game && matches!(window.mode, WindowMode::BorderlessFullscreen(_));
+        #[cfg(not(target_os = "macos"))]
+        let use_simple_fullscreen = false;
+
         winit_window_attributes = match window.mode {
+            WindowMode::BorderlessFullscreen(_) if use_simple_fullscreen => {
+                if let Some(monitor) = maybe_selected_monitor {
+                    winit_window_attributes =
+                        winit_window_attributes.with_position(monitor.position());
+                }
+                let logical_size = LogicalSize::new(window.width(), window.height());
+                if let Some(sf) = window.resolution.scale_factor_override() {
+                    let inner_size = logical_size.to_physical::<f64>(sf.into());
+                    winit_window_attributes.with_inner_size(inner_size)
+                } else {
+                    winit_window_attributes.with_inner_size(logical_size)
+                }
+            }
             WindowMode::BorderlessFullscreen(_) => winit_window_attributes
                 .with_fullscreen(Some(Fullscreen::Borderless(maybe_selected_monitor.clone()))),
             WindowMode::Fullscreen(monitor_selection, video_mode_selection) => {
@@ -305,6 +324,17 @@ impl WinitWindows {
         // Now that the AccessKit adapter is created, it's safe to show
         // the window.
         winit_window.set_visible(window.visible);
+
+        // On macOS, native `toggleFullScreen` Spaces always reveal the menu bar when the mouse hits
+        // the top edge. Using `set_simple_fullscreen` with `borderless_game` applies
+        // `NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar` on a borderless
+        // window sized to the display so the menu bar never pops down on hover while Cmd+Tab works
+        // immediately.
+        #[cfg(target_os = "macos")]
+        if use_simple_fullscreen {
+            use winit::platform::macos::WindowExtMacOS;
+            winit_window.set_simple_fullscreen(true);
+        }
 
         // Do not set the grab mode on window creation if it's none. It can fail on mobile.
         if cursor_options.grab_mode != CursorGrabMode::None {

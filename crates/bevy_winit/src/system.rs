@@ -340,40 +340,86 @@ pub(crate) fn changed_windows(
             }
 
             if window.mode != cache.mode {
-                let new_mode = match window.mode {
-                    WindowMode::BorderlessFullscreen(monitor_selection) => {
-                        Some(Some(winit::window::Fullscreen::Borderless(select_monitor(
-                            &monitors,
-                            winit_window.primary_monitor(),
-                            winit_window.current_monitor(),
-                            &monitor_selection,
-                        ))))
+                #[cfg(target_os = "macos")]
+                let handled_simple = {
+                    use winit::platform::macos::WindowExtMacOS;
+                    if window.borderless_game
+                        && matches!(window.mode, WindowMode::BorderlessFullscreen(_))
+                    {
+                        if winit_window.fullscreen().is_some() {
+                            winit_window.set_fullscreen(None);
+                        }
+                        if let WindowMode::BorderlessFullscreen(monitor_selection) = window.mode
+                            && let Some(monitor) = select_monitor(
+                                &monitors,
+                                winit_window.primary_monitor(),
+                                winit_window.current_monitor(),
+                                &monitor_selection,
+                            )
+                            && winit_window.current_monitor().as_ref() != Some(&monitor)
+                        {
+                            winit_window.set_outer_position(monitor.position());
+                        }
+                        if !winit_window.simple_fullscreen() {
+                            winit_window.set_simple_fullscreen(true);
+                        }
+                        true
+                    } else {
+                        if winit_window.simple_fullscreen() {
+                            winit_window.set_simple_fullscreen(false);
+                        }
+                        false
                     }
-                    WindowMode::Fullscreen(monitor_selection, video_mode_selection) => {
-                        let monitor = select_monitor(
-                            &monitors,
-                            winit_window.primary_monitor(),
-                            winit_window.current_monitor(),
-                            &monitor_selection,
-                        );
-                        Some(Some(resolve_exclusive_fullscreen(
-                            monitor,
-                            monitor_selection,
-                            video_mode_selection,
-                        )))
-                    }
-                    WindowMode::Windowed => Some(None),
                 };
+                #[cfg(not(target_os = "macos"))]
+                let handled_simple = false;
 
-                if let Some(new_mode) = new_mode
-                    && winit_window.fullscreen() != new_mode {
+                if !handled_simple {
+                    let new_mode = match window.mode {
+                        WindowMode::BorderlessFullscreen(monitor_selection) => {
+                            Some(Some(winit::window::Fullscreen::Borderless(select_monitor(
+                                &monitors,
+                                winit_window.primary_monitor(),
+                                winit_window.current_monitor(),
+                                &monitor_selection,
+                            ))))
+                        }
+                        WindowMode::Fullscreen(monitor_selection, video_mode_selection) => {
+                            let monitor = select_monitor(
+                                &monitors,
+                                winit_window.primary_monitor(),
+                                winit_window.current_monitor(),
+                                &monitor_selection,
+                            );
+                            Some(Some(resolve_exclusive_fullscreen(
+                                monitor,
+                                monitor_selection,
+                                video_mode_selection,
+                            )))
+                        }
+                        WindowMode::Windowed => Some(None),
+                    };
+
+                    if let Some(new_mode) = new_mode
+                        && winit_window.fullscreen() != new_mode
+                    {
                         winit_window.set_fullscreen(new_mode);
                     }
+                }
             }
+
+            #[cfg(target_os = "macos")]
+            let is_simple_fullscreen = {
+                use winit::platform::macos::WindowExtMacOS;
+                winit_window.simple_fullscreen()
+            };
+            #[cfg(not(target_os = "macos"))]
+            let is_simple_fullscreen = false;
 
             // Set position before size so the window is on the correct monitor
             // (and thus using the correct scale factor) when size is applied.
-            if window.position != cache.position
+            if !is_simple_fullscreen
+                && window.position != cache.position
                 && let Some(position) = crate::winit_window_position(
                     &window.position,
                     &window.resolution,
@@ -401,7 +447,7 @@ pub(crate) fn changed_windows(
                     window.resolution.physical_height(),
                 );
 
-                if cache_physical_size != requested_physical_size {
+                if !is_simple_fullscreen && cache_physical_size != requested_physical_size {
                     // In `None` case, the request will be handled by winit::event::WindowEvent::Resized
                     if let Some(new_physical_size) = winit_window.request_inner_size(requested_physical_size) {
                         let event = react_to_resize(entity, &mut window, new_physical_size);
