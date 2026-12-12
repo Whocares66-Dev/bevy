@@ -298,17 +298,38 @@ pub fn extract_skins(
         &joints,
     );
 
-    // Extract the transforms for all joints from the scene, and write them into
-    // the staging buffer at the appropriate spot.
-    for (skin_entity, skin) in &skinned_meshes {
-        extract_joints_for_skin(
-            skin_entity.into(),
-            skin,
-            skin_uniforms,
-            &changed_skinned_meshes,
-            &skinned_mesh_inverse_bindposes,
-            &changed_transforms,
-        );
+    // Extract the transforms for active visible skins only (instead of scanning
+    // every hidden/off-screen SkinnedMesh in the world).
+    let SkinUniforms {
+        skin_uniform_info,
+        current_staging_buffer,
+        ..
+    } = skin_uniforms;
+    for (&skin_entity, info) in skin_uniform_info.iter() {
+        if changed_skinned_meshes.contains(*skin_entity) {
+            continue;
+        }
+        let Ok((_, skin)) = skinned_meshes.get(*skin_entity) else {
+            continue;
+        };
+        let Some(skinned_mesh_inverse_bindposes) =
+            skinned_mesh_inverse_bindposes.get(&skin.inverse_bindposes)
+        else {
+            continue;
+        };
+        let base = info.offset() as usize;
+        for (joint_index, (&joint, skinned_mesh_inverse_bindpose)) in skin
+            .joints
+            .iter()
+            .zip(skinned_mesh_inverse_bindposes.iter())
+            .enumerate()
+        {
+            let Ok((_, joint_transform)) = changed_transforms.get(joint) else {
+                continue;
+            };
+            current_staging_buffer[base + joint_index] =
+                joint_transform.affine() * *skinned_mesh_inverse_bindpose;
+        }
     }
 
     // Delete skins that became invisible.
@@ -359,57 +380,6 @@ fn add_or_delete_skins(
             skinned_mesh_inverse_bindposes,
             joints,
         );
-    }
-}
-
-/// Extracts all joints for a single skin and writes their transforms into the
-/// CPU staging buffer.
-fn extract_joints_for_skin(
-    skin_entity: MainEntity,
-    skin: &SkinnedMesh,
-    skin_uniforms: &mut SkinUniforms,
-    changed_skinned_meshes: &Query<
-        (Entity, &ViewVisibility, &SkinnedMesh),
-        Or<(
-            Changed<ViewVisibility>,
-            Changed<SkinnedMesh>,
-            AssetChanged<SkinnedMesh>,
-        )>,
-    >,
-    skinned_mesh_inverse_bindposes: &Assets<SkinnedMeshInverseBindposes>,
-    changed_transforms: &Query<(Entity, &GlobalTransform), Changed<GlobalTransform>>,
-) {
-    // If we initialized the skin this frame, we already populated all
-    // the joints, so there's no need to populate them again.
-    if changed_skinned_meshes.contains(*skin_entity) {
-        return;
-    }
-
-    // Fetch information about the skin.
-    let Some(skin_uniform_info) = skin_uniforms.skin_uniform_info.get(&skin_entity) else {
-        return;
-    };
-    let Some(skinned_mesh_inverse_bindposes) =
-        skinned_mesh_inverse_bindposes.get(&skin.inverse_bindposes)
-    else {
-        return;
-    };
-
-    // Calculate and write in the new joint matrices, if they changed this frame.
-    for (joint_index, (&joint, skinned_mesh_inverse_bindpose)) in skin
-        .joints
-        .iter()
-        .zip(skinned_mesh_inverse_bindposes.iter())
-        .enumerate()
-    {
-        // Skip if the global transform for this joint didn't change.
-        let Ok((_, joint_transform)) = changed_transforms.get(joint) else {
-            continue;
-        };
-
-        let joint_matrix = joint_transform.affine() * *skinned_mesh_inverse_bindpose;
-        skin_uniforms.current_staging_buffer[skin_uniform_info.offset() as usize + joint_index] =
-            joint_matrix;
     }
 }
 

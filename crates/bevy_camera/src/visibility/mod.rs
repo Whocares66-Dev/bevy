@@ -582,43 +582,68 @@ pub fn calculate_bounds(
         }
     }
 
-    update_aabb
-        .par_iter_mut()
-        .for_each(|(mesh_handle, mut old_aabb)| {
-            if let Some(aabb) = meshes.get(mesh_handle).and_then(MeshAabb::get_aabb) {
-                *old_aabb = aabb;
-            }
-        });
+    for (mesh_handle, mut old_aabb) in &mut update_aabb {
+        if let Some(aabb) = meshes.get(mesh_handle).and_then(MeshAabb::get_aabb) {
+            *old_aabb = aabb;
+        }
+    }
 }
 
-// Update the `Aabb` component of all skinned mesh entities with a `DynamicSkinnedMeshBounds`
-// component.
+// Update the `Aabb` component of all visible skinned mesh entities with a
+// `DynamicSkinnedMeshBounds` component when their joints, transforms, visibility,
+// or assets have changed.
 fn update_skinned_mesh_bounds(
     inverse_bindposes_assets: Res<Assets<SkinnedMeshInverseBindposes>>,
     mesh_assets: Res<Assets<Mesh>>,
     mut mesh_entities: Query<
-        (&mut Aabb, &Mesh3d, &SkinnedMesh, Option<&GlobalTransform>),
+        (
+            &mut Aabb,
+            Ref<Mesh3d>,
+            Ref<SkinnedMesh>,
+            Option<Ref<GlobalTransform>>,
+            Option<Ref<InheritedVisibility>>,
+        ),
         With<DynamicSkinnedMeshBounds>,
     >,
     joint_entities: Query<&GlobalTransform>,
+    changed_joints: Query<(), Changed<GlobalTransform>>,
 ) {
-    mesh_entities
-        .par_iter_mut()
-        .for_each(|(mut aabb, mesh, skinned_mesh, world_from_entity)| {
-            if let Some(inverse_bindposes_asset) =
-                inverse_bindposes_assets.get(&skinned_mesh.inverse_bindposes)
-                && let Some(mesh_asset) = mesh_assets.get(mesh)
-                && let Ok(skinned_aabb) = entity_aabb_from_skinned_mesh_bounds(
-                    &joint_entities,
-                    mesh_asset,
-                    skinned_mesh,
-                    inverse_bindposes_asset,
-                    world_from_entity,
-                )
-            {
-                *aabb = skinned_aabb.into();
+    let assets_changed = inverse_bindposes_assets.is_changed() || mesh_assets.is_changed();
+    for (mut aabb, mesh, skinned_mesh, world_from_entity, inherited_visibility) in &mut mesh_entities
+    {
+        if inherited_visibility.as_ref().is_some_and(|v| !v.get()) {
+            continue;
+        }
+        let dirty = assets_changed
+            || aabb.is_added()
+            || mesh.is_changed()
+            || skinned_mesh.is_changed()
+            || world_from_entity.as_ref().is_some_and(Ref::is_changed)
+            || inherited_visibility.as_ref().is_some_and(Ref::is_changed)
+            || skinned_mesh
+                .joints
+                .iter()
+                .any(|&joint| changed_joints.contains(joint));
+        if !dirty {
+            continue;
+        }
+        if let Some(inverse_bindposes_asset) =
+            inverse_bindposes_assets.get(&skinned_mesh.inverse_bindposes)
+            && let Some(mesh_asset) = mesh_assets.get(&*mesh)
+            && let Ok(skinned_aabb) = entity_aabb_from_skinned_mesh_bounds(
+                &joint_entities,
+                mesh_asset,
+                &skinned_mesh,
+                inverse_bindposes_asset,
+                world_from_entity.as_deref(),
+            )
+        {
+            let new_aabb: Aabb = skinned_aabb.into();
+            if *aabb != new_aabb {
+                *aabb = new_aabb;
             }
-        });
+        }
+    }
 }
 
 /// Updates [`Frustum`].
