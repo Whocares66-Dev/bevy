@@ -65,6 +65,12 @@ pub struct RenderMaterialBindings {
     #[deref]
     bindings: HashMap<UntypedAssetId, MaterialBindingId>,
 
+    /// Material asset IDs whose [`MaterialBindingId`] (bindless slab group or
+    /// slot) changed during [`Self::prepare_material`] this frame, so GPU
+    /// mesh-preprocessing can refresh their cached slot without waiting for a
+    /// mesh transform change.
+    relocated: HashSet<UntypedAssetId>,
+
     /// The bind group we're building up.
     ///
     /// This is cleared and reused for every asset that we build in order to
@@ -318,7 +324,7 @@ enum BindingResourceArray<'a> {
 
 /// The location of a material (either bindless or non-bindless) within the
 /// slabs.
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable, Reflect)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable, Reflect)]
 #[reflect(Clone, Default)]
 #[repr(C)]
 pub struct MaterialBindingId {
@@ -353,7 +359,7 @@ impl From<u32> for MaterialBindGroupIndex {
 /// In bindless mode, this slot is needed to locate the material data in each
 /// bind group, since multiple materials are packed into a single slab. In
 /// non-bindless mode, this slot is always 0.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable, Reflect, Deref, DerefMut)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable, Reflect, Deref, DerefMut)]
 #[reflect(Default, Clone, PartialEq)]
 #[repr(C)]
 pub struct MaterialBindGroupSlot(pub u32);
@@ -1178,6 +1184,13 @@ impl MaterialBindlessSlab {
             pre_existing_resources: HashMap::default(),
             needed_free_slots: 0,
         };
+        let mut seen_new_buffers: HashSet<(BindlessIndex, BindingResourceId)> = HashSet::default();
+        let mut seen_new_shader_buffers: HashSet<(BindlessIndex, BindingResourceId)> =
+            HashSet::default();
+        let mut seen_new_textures: HashSet<(BindlessResourceType, BindingResourceId)> =
+            HashSet::default();
+        let mut seen_new_samplers: HashSet<(BindlessResourceType, BindingResourceId)> =
+            HashSet::default();
 
         for &(bindless_index, ref unprepared_binding_resource) in
             unprepared_binding_resources.iter()
@@ -1192,13 +1205,18 @@ impl MaterialBindlessSlab {
                         );
                         return None;
                     };
-                    match binding_array.find(BindingResourceId::Buffer(buffer.id())) {
+                    let id = BindingResourceId::Buffer(buffer.id());
+                    match binding_array.find(id) {
                         Some(slot) => {
                             allocation_candidate
                                 .pre_existing_resources
                                 .insert(bindless_index, slot);
                         }
-                        None => allocation_candidate.needed_free_slots += 1,
+                        None => {
+                            if seen_new_buffers.insert((bindless_index, id)) {
+                                allocation_candidate.needed_free_slots += 1;
+                            }
+                        }
                     }
                 }
 
@@ -1210,13 +1228,18 @@ impl MaterialBindlessSlab {
                         );
                         return None;
                     };
-                    match binding_array.find(BindingResourceId::ShaderBuffer(shader_buffer.id())) {
+                    let id = BindingResourceId::ShaderBuffer(shader_buffer.id());
+                    match binding_array.find(id) {
                         Some(slot) => {
                             allocation_candidate
                                 .pre_existing_resources
                                 .insert(bindless_index, slot);
                         }
-                        None => allocation_candidate.needed_free_slots += 1,
+                        None => {
+                            if seen_new_shader_buffers.insert((bindless_index, id)) {
+                                allocation_candidate.needed_free_slots += 1;
+                            }
+                        }
                     }
                 }
 
@@ -1229,32 +1252,13 @@ impl MaterialBindlessSlab {
                     ref texture_view,
                 ) => {
                     let bindless_resource_type = BindlessResourceType::from(texture_view_dimension);
+                    let id =
+                        BindingResourceId::TextureView(texture_view_dimension, texture_view.id());
                     match self
                         .textures
                         .get(&bindless_resource_type)
                         .expect("Missing binding array for texture")
-                        .find(BindingResourceId::TextureView(
-                            texture_view_dimension,
-                            texture_view.id(),
-                        )) {
-                        Some(slot) => {
-                            allocation_candidate
-                                .pre_existing_resources
-                                .insert(bindless_index, slot);
-                        }
-                        None => {
-                            allocation_candidate.needed_free_slots += 1;
-                        }
-                    }
-                }
-
-                UnpreparedBindingResource::Sampler(sampler_binding_type, ref sampler) => {
-                    let bindless_resource_type = BindlessResourceType::from(sampler_binding_type);
-                    match self
-                        .samplers
-                        .get(&bindless_resource_type)
-                        .expect("Missing binding array for sampler")
-                        .find(BindingResourceId::Sampler(sampler.id()))
+                        .find(id)
                     {
                         Some(slot) => {
                             allocation_candidate
@@ -1262,7 +1266,31 @@ impl MaterialBindlessSlab {
                                 .insert(bindless_index, slot);
                         }
                         None => {
-                            allocation_candidate.needed_free_slots += 1;
+                            if seen_new_textures.insert((bindless_resource_type, id)) {
+                                allocation_candidate.needed_free_slots += 1;
+                            }
+                        }
+                    }
+                }
+
+                UnpreparedBindingResource::Sampler(sampler_binding_type, ref sampler) => {
+                    let bindless_resource_type = BindlessResourceType::from(sampler_binding_type);
+                    let id = BindingResourceId::Sampler(sampler.id());
+                    match self
+                        .samplers
+                        .get(&bindless_resource_type)
+                        .expect("Missing binding array for sampler")
+                        .find(id)
+                    {
+                        Some(slot) => {
+                            allocation_candidate
+                                .pre_existing_resources
+                                .insert(bindless_index, slot);
+                        }
+                        None => {
+                            if seen_new_samplers.insert((bindless_resource_type, id)) {
+                                allocation_candidate.needed_free_slots += 1;
+                            }
                         }
                     }
                 }
@@ -1295,7 +1323,7 @@ impl MaterialBindlessSlab {
             let binding_resource_id = BindingResourceId::from(unprepared_binding_resource);
             let increment_allocated_resource_count = match unprepared_binding_resource {
                 UnpreparedBindingResource::Buffer(buffer) => {
-                    let slot = self
+                    let (slot, inserted_new) = self
                         .buffers
                         .get_mut(&bindless_index)
                         .expect("Buffer binding array should exist")
@@ -1304,11 +1332,11 @@ impl MaterialBindlessSlab {
 
                     debug_assert!(pre_existing_slot
                         .is_none_or(|pre_existing_slot| *pre_existing_slot == slot));
-                    pre_existing_slot.is_none()
+                    inserted_new
                 }
 
                 UnpreparedBindingResource::ShaderBuffer(shader_buffer) => {
-                    let slot = self
+                    let (slot, inserted_new) = self
                         .shader_buffers
                         .get_mut(&bindless_index)
                         .expect("Shader buffer binding array should exist")
@@ -1317,7 +1345,7 @@ impl MaterialBindlessSlab {
 
                     debug_assert!(pre_existing_slot
                         .is_none_or(|pre_existing_slot| *pre_existing_slot == slot));
-                    pre_existing_slot.is_none()
+                    inserted_new
                 }
 
                 UnpreparedBindingResource::Data(data_range) => {
@@ -1340,7 +1368,7 @@ impl MaterialBindlessSlab {
                 UnpreparedBindingResource::TextureView(texture_view_dimension, texture_view) => {
                     let bindless_resource_type =
                         BindlessResourceType::from(*texture_view_dimension);
-                    let slot = self
+                    let (slot, inserted_new) = self
                         .textures
                         .get_mut(&bindless_resource_type)
                         .expect("Texture array should exist")
@@ -1349,12 +1377,12 @@ impl MaterialBindlessSlab {
 
                     debug_assert!(pre_existing_slot
                         .is_none_or(|pre_existing_slot| *pre_existing_slot == slot));
-                    pre_existing_slot.is_none()
+                    inserted_new
                 }
 
                 UnpreparedBindingResource::Sampler(sampler_binding_type, sampler) => {
                     let bindless_resource_type = BindlessResourceType::from(*sampler_binding_type);
-                    let slot = self
+                    let (slot, inserted_new) = self
                         .samplers
                         .get_mut(&bindless_resource_type)
                         .expect("Sampler should exist")
@@ -1363,11 +1391,13 @@ impl MaterialBindlessSlab {
 
                     debug_assert!(pre_existing_slot
                         .is_none_or(|pre_existing_slot| *pre_existing_slot == slot));
-                    pre_existing_slot.is_none()
+                    inserted_new
                 }
             };
 
-            // Bump the allocated resource count.
+            // Bump the allocated resource count only when a new binding array
+            // slot was actually allocated (not when deduplicating a resource
+            // already present or repeated within the same material).
             if increment_allocated_resource_count {
                 self.allocated_resource_count += 1;
             }
@@ -1466,8 +1496,7 @@ impl MaterialBindlessSlab {
             let binding_resource_id = BindingResourceId::from(unprepared_binding_resource);
 
             match unprepared_binding_resource {
-                UnpreparedBindingResource::Buffer(_)
-                | UnpreparedBindingResource::ShaderBuffer(_) => {
+                UnpreparedBindingResource::Buffer(_) => {
                     // Ignore this buffer if it's not in our bindless index
                     // table.
                     if bindless_index_table
@@ -1477,6 +1506,27 @@ impl MaterialBindlessSlab {
                             // buffer.
                             !self
                                 .buffers
+                                .get(&bindless_index)
+                                .is_some_and(|binding_array| {
+                                    binding_array
+                                        .slot_references(binding_index, binding_resource_id)
+                                })
+                        })
+                    {
+                        return false;
+                    }
+                }
+
+                UnpreparedBindingResource::ShaderBuffer(_) => {
+                    // Ignore this shader buffer if it's not in our bindless
+                    // index table.
+                    if bindless_index_table
+                        .get_binding(bind_group_slot, bindless_index)
+                        .is_some_and(|binding_index| {
+                            // Make sure that the slot references the correct
+                            // shader buffer.
+                            !self
+                                .shader_buffers
                                 .get(&bindless_index)
                                 .is_some_and(|binding_array| {
                                     binding_array
@@ -2120,8 +2170,10 @@ where
     }
 
     /// Inserts a bindless resource into a binding array and returns the index
-    /// of the slot it was inserted into.
-    fn insert(&mut self, binding_resource_id: BindingResourceId, resource: R) -> u32 {
+    /// of the slot it was inserted into along with whether a new slot was
+    /// allocated (`true`) or an existing slot's reference count was bumped
+    /// (`false`).
+    fn insert(&mut self, binding_resource_id: BindingResourceId, resource: R) -> (u32, bool) {
         match self.resource_to_slot.entry(binding_resource_id) {
             Entry::Occupied(o) => {
                 let slot = *o.get();
@@ -2131,7 +2183,7 @@ where
                     .expect("A slot in the resource_to_slot map should have a value")
                     .ref_count += 1;
 
-                slot
+                (slot, false)
             }
             Entry::Vacant(v) => {
                 let slot = self.free_slots.pop().unwrap_or(self.len);
@@ -2144,7 +2196,7 @@ where
                 self.bindings[slot as usize] = Some(MaterialBindlessBinding::new(resource));
 
                 self.len += 1;
-                slot
+                (slot, true)
             }
         }
     }
@@ -2755,6 +2807,18 @@ impl MaterialBindGroupAllocators {
 }
 
 impl RenderMaterialBindings {
+    /// Returns the set of material asset IDs whose [`MaterialBindingId`]
+    /// changed during [`Self::prepare_material`] this frame.
+    pub fn relocated(&self) -> &HashSet<UntypedAssetId> {
+        &self.relocated
+    }
+
+    /// Clears the set of relocated material asset IDs after mesh instances have
+    /// been updated.
+    pub fn clear_relocated(&mut self) {
+        self.relocated.clear();
+    }
+
     /// Prepares a material asset for the render world.
     ///
     /// This method allocates the material in the bind group allocators and
@@ -2806,6 +2870,9 @@ impl RenderMaterialBindings {
                             let new_binding = bind_group_allocator
                                 .allocate_unprepared(&mut self.bind_group_builder, material_layout);
                             *occupied_entry.get_mut() = new_binding;
+                            if new_binding != old_binding {
+                                self.relocated.insert(material_id.into());
+                            }
                             Ok(new_binding)
                         }
                     }
@@ -2833,7 +2900,13 @@ impl RenderMaterialBindings {
                         // Store the resulting bind group directly in the slot.
                         let material_binding_id = bind_group_allocator
                             .allocate_prepared(prepared_bind_group, material_layout.clone());
-                        self.insert(material_id.into(), material_binding_id);
+                        if let Some(old_binding) = self
+                            .bindings
+                            .insert(material_id.into(), material_binding_id)
+                            && old_binding != material_binding_id
+                        {
+                            self.relocated.insert(material_id.into());
+                        }
                         Ok(material_binding_id)
                     }
                     Err(AsBindGroupError::RetryNextUpdate) => {
@@ -2905,5 +2978,96 @@ mod tests {
         // Can find an actual entry.
         let table = slab.get_bindless_index_table(BindlessIndex(2)).unwrap();
         assert_eq!(table.binding_number, BindingNumber(1));
+    }
+
+    #[test]
+    fn shader_buffer_update_and_duplicate_resource_count() {
+        use crate::render_resource::BindlessBufferDescriptor;
+
+        let descriptor = BindlessDescriptor {
+            resources: vec![
+                BindlessResourceType::DataBuffer,
+                BindlessResourceType::ShaderBuffer,
+                BindlessResourceType::ShaderBuffer,
+            ]
+            .into(),
+            buffers: vec![
+                BindlessBufferDescriptor {
+                    binding_number: BindingNumber(10),
+                    bindless_index: BindlessIndex(0),
+                    size: Some(16),
+                },
+                BindlessBufferDescriptor {
+                    binding_number: BindingNumber(11),
+                    bindless_index: BindlessIndex(1),
+                    size: None,
+                },
+                BindlessBufferDescriptor {
+                    binding_number: BindingNumber(12),
+                    bindless_index: BindlessIndex(2),
+                    size: None,
+                },
+            ]
+            .into(),
+            index_tables: vec![BindlessIndexTableDescriptor {
+                indices: BindlessIndex(0)..BindlessIndex(3),
+                binding_number: BindingNumber(0),
+            }]
+            .into(),
+        };
+        let mut slab = MaterialBindlessSlab::new(&descriptor);
+
+        let sb = Handle::<ShaderBuffer>::default();
+        let make_builder = |fill: u8| {
+            let mut builder = BindGroupBuilder::default();
+            builder.data_buffer.extend_from_slice(&[fill; 16]);
+            builder
+                .binding_resources
+                .push((0, UnpreparedBindingResource::Data(0..16)));
+            builder
+                .binding_resources
+                .push((1, UnpreparedBindingResource::ShaderBuffer(sb.clone())));
+            builder
+                .binding_resources
+                .push((2, UnpreparedBindingResource::ShaderBuffer(sb.clone())));
+            builder
+        };
+
+        let mut builder = make_builder(1);
+        let slot = slab
+            .try_allocate(&mut builder, 64)
+            .expect("initial allocation should succeed");
+        // Two distinct shader buffer binding arrays (indices 1 and 2) each allocate 1 resource.
+        assert_eq!(slab.allocated_resource_count, 2);
+
+        // Mutating POD data while keeping the same ShaderBuffers must take the in-place fast path.
+        let mut updated = make_builder(2);
+        assert!(
+            slab.try_update_data(slot, &mut updated),
+            "unchanged ShaderBuffer bindings must not fail gpu_resources_are_unchanged"
+        );
+
+        // Freeing the slot must bring allocated_resource_count back to 0.
+        slab.free(slot, &descriptor);
+        assert_eq!(slab.allocated_resource_count, 0);
+    }
+
+    #[test]
+    fn binding_array_duplicate_insert_tracks_new_slot_and_frees_cleanly() {
+        let mut array = MaterialBindlessBindingArray::<Handle<ShaderBuffer>>::new(
+            BindingNumber(11),
+            BindlessResourceType::ShaderBuffer,
+        );
+        let sb = Handle::<ShaderBuffer>::default();
+        let id = BindingResourceId::ShaderBuffer(sb.id());
+
+        let (slot1, new1) = array.insert(id, sb.clone());
+        let (slot2, new2) = array.insert(id, sb);
+        assert_eq!(slot1, slot2);
+        assert!(new1);
+        assert!(!new2);
+
+        assert!(!array.remove(slot1));
+        assert!(array.remove(slot2));
     }
 }

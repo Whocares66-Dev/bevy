@@ -2502,12 +2502,13 @@ pub fn collect_meshes_for_gpu_building(
     mut render_gpu_culled_entities: ResMut<RenderGpuCulledEntities>,
     mesh_allocator: Res<MeshAllocator>,
     mesh_material_ids: Res<RenderMaterialInstances>,
-    render_material_bindings: Res<RenderMaterialBindings>,
+    mut render_material_bindings: ResMut<RenderMaterialBindings>,
     render_lightmaps: Res<RenderLightmaps>,
     skin_uniforms: Res<SkinUniforms>,
     morph_indices: Res<MorphIndices>,
     frame_count: Res<FrameCount>,
     mut meshes_to_reextract_next_frame: ResMut<MeshesToReextractNextFrame>,
+    mut dirty_specializations: ResMut<DirtySpecializations>,
 ) {
     let RenderMeshInstances::GpuBuilding(render_mesh_instances) =
         render_mesh_instances.into_inner()
@@ -2546,7 +2547,7 @@ pub fn collect_meshes_for_gpu_building(
         // Reference data shared between tasks
         let mesh_allocator = &mesh_allocator;
         let mesh_material_ids = &mesh_material_ids;
-        let render_material_bindings = &render_material_bindings;
+        let render_material_bindings = &*render_material_bindings;
         let render_lightmaps = &render_lightmaps;
         let skin_uniforms = &skin_uniforms;
         let frame_count = *frame_count;
@@ -2747,6 +2748,43 @@ pub fn collect_meshes_for_gpu_building(
     while let Ok(batch) = reextract_rx.recv() {
         let entity = batch;
         meshes_to_reextract_next_frame.insert(entity);
+    }
+    // If any bindless material relocated to a new `(group, slot)` during
+    // `PrepareAssets`, propagate its updated binding index and GPU slot to all
+    // already-extracted mesh instances referencing it.
+    if !render_material_bindings.relocated().is_empty() {
+        for (&entity, render_mesh_instance) in render_mesh_instances.iter() {
+            let Some(mesh_material) = mesh_material_ids.mesh_material(entity) else {
+                continue;
+            };
+            if !render_material_bindings
+                .relocated()
+                .contains(&mesh_material)
+            {
+                continue;
+            }
+            let Some(&new_binding) = render_material_bindings.get(&mesh_material) else {
+                continue;
+            };
+            if render_mesh_instance.shared.material_bindings_index() != new_binding {
+                render_mesh_instance
+                    .shared
+                    .set_material_bindings_index(new_binding);
+                let current_uniform_index =
+                    render_mesh_instance.gpu_specific.current_uniform_index();
+                let mut uniform = current_input_buffer.get_unchecked(current_uniform_index);
+                let lightmap_slot = uniform.material_and_lightmap_bind_group_slot & 0xffff_0000;
+                let material_slot = u32::from(new_binding.slot);
+                debug_assert!(
+                    material_slot <= 0xFFFF,
+                    "Material bind group slot {material_slot} overflowed"
+                );
+                uniform.material_and_lightmap_bind_group_slot = material_slot | lightmap_slot;
+                current_input_buffer.set(current_uniform_index, uniform);
+                dirty_specializations.changed_renderables.insert(entity);
+            }
+        }
+        render_material_bindings.clear_relocated();
     }
     // Buffers can't be empty. Make sure there's something in the previous input buffer.
     previous_input_buffer.ensure_nonempty();
