@@ -289,11 +289,15 @@ fn remap_for_wave_reduction(a: u32) -> vec2u {
 }
 
 fn reduce_load_mip_0(tex: vec2u) -> f32 {
+    @if(MULTISAMPLE) {
+    return reduce_multisampled_depth(tex);
+    } @else {
     let a = load_mip_0(tex.x, tex.y);
     let b = load_mip_0(tex.x + 1u, tex.y);
     let c = load_mip_0(tex.x, tex.y + 1u);
     let d = load_mip_0(tex.x + 1u, tex.y + 1u);
     return reduce_4(vec4(a, b, c, d));
+    }
 }
 
 fn reduce_load_mip_6(tex: vec2u) -> f32 {
@@ -305,21 +309,20 @@ fn reduce_load_mip_6(tex: vec2u) -> f32 {
     ));
 }
 
-/// Loads the top mip level at virtual position (x, y).
-///
-/// This is the value that *would be* returned from sampling a scaled depth
-/// buffer with side lengths rounded up to the next power of two, without
-/// actually constructing such a depth buffer.
-///
-/// See the comments in `ViewDepthPyramid::downsample_depth` for more
-/// information.
-fn load_mip_0(x: u32, y: u32) -> f32 {
-    let actual_size = textureDimensions(mip_0).xy;
+/// Map a virtual texel center to the source depth buffer. See
+/// `ViewDepthPyramid::downsample_depth_with_ctx` for the virtual grid size.
+fn mip_0_uv(tex: vec2u, actual_size: vec2u) -> vec2f {
     let virtual_size = vec2<u32>(
         next_power_of_two(actual_size.x),
         next_power_of_two(actual_size.y)
     );
-    let virtual_uv = (vec2<f32>(f32(x), f32(y)) + 0.5) / vec2<f32>(virtual_size);
+    return (vec2f(tex) + 0.5) / vec2f(virtual_size);
+}
+
+@if(!MULTISAMPLE)
+fn load_mip_0(x: u32, y: u32) -> f32 {
+    let actual_size = textureDimensions(mip_0).xy;
+    let virtual_uv = mip_0_uv(vec2u(x, y), actual_size);
     @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT) {
     let virtual_st = virtual_uv * vec2<f32>(actual_size);
     let visibility = load_mip_0_meshlet(virtual_st, 32u);
@@ -328,17 +331,6 @@ fn load_mip_0(x: u32, y: u32) -> f32 {
     let virtual_st = virtual_uv * vec2<f32>(actual_size);
     let visibility = load_mip_0_meshlet(virtual_st, 0u);
     return reduce_4(visibility);
-    } @elif(MULTISAMPLE) {
-    // Downsample the top level.
-    // The top level is multisampled, so we need to loop over all the samples
-    // and reduce them to 1.
-    let virtual_st = virtual_uv * vec2<f32>(actual_size);
-    var result = load_mip_0_single_sample(virtual_st, 0);
-    let sample_count = i32(textureNumSamples(mip_0));
-    for (var sample = 1; sample < sample_count; sample += 1) {
-        result = min(result, load_mip_0_single_sample(virtual_st, sample));
-    }
-    return result;
     } @else {
     return reduce_4(textureGather(mip_0, samplr, virtual_uv));
     }
@@ -361,22 +353,35 @@ fn load_mip_0_meshlet(st: vec2<f32>, shift: u32) -> vec4<f32> {
     );
 }
 
-/// Loads a single 2×2 square of texels at the given position from the source
-/// image, reduces them, and returns the result.
-///
-/// `st` should be in texels, not in the [0, 1] range like UVs. That is, `st` is
-/// `uv * textureDimensions(mip_0).xy`.
+/// The four 2x2 gathers overlap. The virtual grid is at least as large as
+/// the source, so adjacent gather origins differ by zero or one per axis.
+/// Their union is at most 3x3. If two origins coincide, the last row or
+/// column repeats the middle one, leaving the minimum unchanged.
 @if(MULTISAMPLE)
-fn load_mip_0_single_sample(st: vec2<f32>, sample: i32) -> f32 {
-    let st0 = vec2<u32>(floor(st - 0.5));
-    let st1 = st0 + 1u;
-    let v = vec4<f32>(
-        textureLoad(mip_0, vec2<u32>(st0.x, st0.y), sample),
-        textureLoad(mip_0, vec2<u32>(st0.x, st1.y), sample),
-        textureLoad(mip_0, vec2<u32>(st1.x, st0.y), sample),
-        textureLoad(mip_0, vec2<u32>(st1.x, st1.y), sample)
-    );
-    return reduce_4(v);
+fn reduce_multisampled_depth(tex: vec2u) -> f32 {
+    let size = textureDimensions(mip_0).xy;
+    let lo = vec2u(floor(mip_0_uv(tex, size) * vec2f(size) - 0.5));
+    let hi = vec2u(floor(mip_0_uv(tex + 1u, size) * vec2f(size) - 0.5)) + 1u;
+    let xs = vec3u(lo.x, lo.x + 1u, hi.x);
+
+    // A single uncovered sample must still keep the region visible.
+    var result = 1.0;
+    let sample_count = i32(textureNumSamples(mip_0));
+    for (var sample = 0; sample < sample_count; sample += 1) {
+        let a = reduce_depth_row(xs, lo.y, sample);
+        let b = reduce_depth_row(xs, lo.y + 1u, sample);
+        let c = reduce_depth_row(xs, hi.y, sample);
+        result = reduce_4(vec4(result, a, b, c));
+    }
+    return result;
+}
+
+@if(MULTISAMPLE)
+fn reduce_depth_row(xs: vec3u, y: u32, sample: i32) -> f32 {
+    let a = textureLoad(mip_0, vec2u(xs.x, y), sample);
+    let b = textureLoad(mip_0, vec2u(xs.y, y), sample);
+    let c = textureLoad(mip_0, vec2u(xs.z, y), sample);
+    return min(min(a, b), c);
 }
 
 fn reduce_4(v: vec4f) -> f32 {
