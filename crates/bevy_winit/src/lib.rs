@@ -116,6 +116,15 @@ impl Plugin for WinitPlugin {
             let initial_windows = initial_windows_state.get(app.world()).unwrap();
             let initially_focused = initial_windows.iter().any(|(_, window)| window.focused);
             event_loop_builder.with_activate_ignoring_other_apps(initially_focused);
+
+            // Keep the app out of the Dock and the application switcher if all its windows
+            // should be skipped by the taskbar, which on macOS is the app's activation policy:
+            // the Dock lists apps, not windows. Its windows are shown and focused by a click
+            // as any other's. An app with no startup window keeps winit's default.
+            if macos_skips_dock(initial_windows.iter().map(|(_, window)| window)) {
+                use winit::platform::macos::ActivationPolicy;
+                event_loop_builder.with_activation_policy(ActivationPolicy::Accessory);
+            }
         }
 
         #[cfg(target_os = "windows")]
@@ -176,6 +185,14 @@ impl Plugin for WinitPlugin {
             },
         );
     }
+}
+
+/// Whether an app with these startup windows is kept out of the macOS Dock and application
+/// switcher: it has at least one window, and every one has [`Window::skip_taskbar`] set.
+#[cfg(any(target_os = "macos", test))]
+fn macos_skips_dock<'a>(windows: impl IntoIterator<Item = &'a Window>) -> bool {
+    let mut windows = windows.into_iter().peekable();
+    windows.peek().is_some() && windows.all(|window| window.skip_taskbar)
 }
 
 /// Events that can be sent to perform actions inside the winit event loop.
@@ -267,3 +284,25 @@ pub type CreateWindowParams<'w, 's> = (
 
 /// The parameters of the [`create_monitors`] system.
 pub type CreateMonitorParams<'w, 's> = (Commands<'w, 's>, ResMut<'w, WinitMonitors>);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window(skip_taskbar: bool) -> Window {
+        Window {
+            skip_taskbar,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn macos_skips_the_dock_only_when_every_startup_window_skips_the_taskbar() {
+        assert!(macos_skips_dock(&[window(true)]));
+        assert!(macos_skips_dock(&[window(true), window(true)]));
+        assert!(!macos_skips_dock(&[window(false)]));
+        assert!(!macos_skips_dock(&[window(true), window(false)]));
+        // An app that creates its windows later is a regular app.
+        assert!(!macos_skips_dock(&[]));
+    }
+}

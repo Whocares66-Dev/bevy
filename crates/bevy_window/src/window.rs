@@ -310,7 +310,11 @@ pub struct Window {
     ///
     /// ## Platform-specific
     ///
-    /// - Only supported on Windows.
+    /// - **Windows:** The window is not shown in the taskbar.
+    /// - **macOS:** The Dock lists apps, not windows: if every window the app starts with
+    ///   has this set, the app is kept out of the Dock and the application switcher
+    ///   (its activation policy is `Accessory`). Its windows are shown as any other's.
+    /// - **Other platforms:** Unsupported.
     pub skip_taskbar: bool,
     /// Sets whether the window should draw over its child windows.
     ///
