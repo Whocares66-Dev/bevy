@@ -131,6 +131,7 @@ pub fn meshlet_visibility_buffer_raster(
             "downsample_depth",
             &mut ctx,
             &meshlet_view_bind_groups.downsample_depth,
+            &meshlet_view_bind_groups.downsample_depth_mip_chain,
             downsample_depth_first_pipeline,
             downsample_depth_second_pipeline,
         );
@@ -184,6 +185,7 @@ pub fn meshlet_visibility_buffer_raster(
             "downsample_depth",
             &mut ctx,
             &meshlet_view_bind_groups.downsample_depth,
+            &meshlet_view_bind_groups.downsample_depth_mip_chain,
             downsample_depth_first_pipeline,
             downsample_depth_second_pipeline,
         );
@@ -254,6 +256,7 @@ pub fn meshlet_visibility_buffer_raster(
                 "downsample_depth",
                 &mut ctx,
                 &meshlet_view_bind_groups.downsample_depth,
+                &meshlet_view_bind_groups.downsample_depth_mip_chain,
                 downsample_depth_first_shadow_view_pipeline,
                 downsample_depth_second_shadow_view_pipeline,
             );
@@ -300,6 +303,7 @@ pub fn meshlet_visibility_buffer_raster(
                 "downsample_depth",
                 &mut ctx,
                 &meshlet_view_bind_groups.downsample_depth,
+                &meshlet_view_bind_groups.downsample_depth_mip_chain,
                 downsample_depth_first_shadow_view_pipeline,
                 downsample_depth_second_shadow_view_pipeline,
             );
