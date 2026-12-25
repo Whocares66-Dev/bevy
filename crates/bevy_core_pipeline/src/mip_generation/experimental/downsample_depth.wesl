@@ -2,7 +2,8 @@
 //! Based on FidelityFX SPD v2.1 https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/d7531ae47d8b36a5d4025663e731a47a38be882f/sdk/include/FidelityFX/gpu/spd/ffx_spd.h#L528
 //!
 //! `mip_0` may be of any size, but `mip_1` and down must have side lengths that
-//! are powers of two.
+//! are powers of two. Only the `source_origin`/`source_size` region of `mip_0`
+//! is read.
 
 @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT)
 @group(0) @binding(0) var mip_0: texture_storage_2d<r64uint, read>;
@@ -25,7 +26,11 @@
 @group(0) @binding(11) var mip_11: texture_storage_2d<r32float, write>;
 @group(0) @binding(12) var mip_12: texture_storage_2d<r32float, write>;
 @group(0) @binding(13) var samplr: sampler;
-struct Constants { max_mip_level: u32 }
+struct Constants {
+    source_origin: vec2<u32>,
+    source_size: vec2<u32>,
+    max_mip_level: u32,
+}
 var<immediate> constants: Constants;
 
 // TODO:
@@ -309,38 +314,44 @@ fn reduce_load_mip_6(tex: vec2u) -> f32 {
     ));
 }
 
-/// Map a virtual texel center to the source depth buffer. See
-/// `ViewDepthPyramid::downsample_depth_with_ctx` for the virtual grid size.
-fn mip_0_uv(tex: vec2u, actual_size: vec2u) -> vec2f {
-    let virtual_size = vec2<u32>(
-        next_power_of_two(actual_size.x),
-        next_power_of_two(actual_size.y)
+/// Map a virtual texel center into the source region of `mip_0`, keeping the
+/// 2x2 gather footprint around `st` inside `[source_origin, source_origin + source_size)`.
+/// See `ViewDepthPyramid::downsample_depth_with_ctx` for the virtual grid size.
+fn mip_0_st(tex: vec2u) -> vec2f {
+    let source_origin = vec2f(constants.source_origin);
+    let source_size = constants.source_size;
+    let virtual_size = vec2u(
+        next_power_of_two(source_size.x),
+        next_power_of_two(source_size.y)
     );
-    return (vec2f(tex) + 0.5) / vec2f(virtual_size);
+    let virtual_uv = (vec2f(tex) + 0.5) / vec2f(virtual_size);
+    let max_st = source_origin + vec2f(source_size) - 1.0;
+    let min_st = min(source_origin + 1.0, max_st);
+    return clamp(
+        source_origin + virtual_uv * vec2f(source_size),
+        min_st,
+        max_st,
+    );
 }
 
 @if(!MULTISAMPLE)
 fn load_mip_0(x: u32, y: u32) -> f32 {
-    let actual_size = textureDimensions(mip_0).xy;
-    let virtual_uv = mip_0_uv(vec2u(x, y), actual_size);
+    let st = mip_0_st(vec2u(x, y));
     @if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT) {
-    let virtual_st = virtual_uv * vec2<f32>(actual_size);
-    let visibility = load_mip_0_meshlet(virtual_st, 32u);
+    let visibility = load_mip_0_meshlet(st, 32u);
     return reduce_4(visibility);
     } @elif(MESHLET) {
-    let virtual_st = virtual_uv * vec2<f32>(actual_size);
-    let visibility = load_mip_0_meshlet(virtual_st, 0u);
+    let visibility = load_mip_0_meshlet(st, 0u);
     return reduce_4(visibility);
     } @else {
-    return reduce_4(textureGather(mip_0, samplr, virtual_uv));
+    return reduce_4(textureGather(mip_0, samplr, st / vec2<f32>(textureDimensions(mip_0))));
     }
 }
 
 /// Loads a single 2×2 square of texels at the given position from the source
 /// image and returns all four (like `textureGather` does).
 ///
-/// `st` should be in texels, not in the [0, 1] range like UVs. That is, `st` is
-/// `uv * textureDimensions(mip_0).xy`.
+/// `st` should be in texels, not in the [0, 1] range like UVs.
 @if(MESHLET)
 fn load_mip_0_meshlet(st: vec2<f32>, shift: u32) -> vec4<f32> {
     let st0 = vec2<u32>(floor(st - 0.5));
@@ -354,22 +365,24 @@ fn load_mip_0_meshlet(st: vec2<f32>, shift: u32) -> vec4<f32> {
 }
 
 /// The four 2x2 gathers overlap. The virtual grid is at least as large as
-/// the source, so adjacent gather origins differ by zero or one per axis.
+/// the source region, so adjacent gather origins differ by zero or one per axis.
 /// Their union is at most 3x3. If two origins coincide, the last row or
 /// column repeats the middle one, leaving the minimum unchanged.
 @if(MULTISAMPLE)
 fn reduce_multisampled_depth(tex: vec2u) -> f32 {
-    let size = textureDimensions(mip_0).xy;
-    let lo = vec2u(floor(mip_0_uv(tex, size) * vec2f(size) - 0.5));
-    let hi = vec2u(floor(mip_0_uv(tex + 1u, size) * vec2f(size) - 0.5)) + 1u;
-    let xs = vec3u(lo.x, lo.x + 1u, hi.x);
+    let min_coord = vec2f(constants.source_origin);
+    let max_coord = constants.source_origin + max(constants.source_size, vec2u(1u)) - 1u;
+    let lo = vec2u(max(floor(mip_0_st(tex) - 0.5), min_coord));
+    let hi = min(vec2u(max(floor(mip_0_st(tex + 1u) - 0.5), min_coord)) + 1u, max_coord);
+    let mid = min(lo + 1u, hi);
+    let xs = vec3u(lo.x, mid.x, hi.x);
 
     // A single uncovered sample must still keep the region visible.
     var result = 1.0;
     let sample_count = i32(textureNumSamples(mip_0));
     for (var sample = 0; sample < sample_count; sample += 1) {
         let a = reduce_depth_row(xs, lo.y, sample);
-        let b = reduce_depth_row(xs, lo.y + 1u, sample);
+        let b = reduce_depth_row(xs, mid.y, sample);
         let c = reduce_depth_row(xs, hi.y, sample);
         result = reduce_4(vec4(result, a, b, c));
     }
